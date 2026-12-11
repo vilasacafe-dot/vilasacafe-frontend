@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { ChevronLeft, Wallet, MapPin, Phone, StickyNote } from 'lucide-react';
+import { ChevronLeft, Wallet, MapPin, Phone, StickyNote, AlertTriangle } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { useOrderRealtime } from '../../hooks/useOrderRealtime.js';
 import OrderTimeline from '../../components/OrderTimeline.jsx';
@@ -8,13 +8,17 @@ import OrderStatusBadge from '../../components/OrderStatusBadge.jsx';
 import CafeEmpty from '../../components/CafeEmpty.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Spinner from '../../components/Spinner.jsx';
+import { useToast } from '../../context/ToastContext.jsx';
 import { formatINR, formatDateTime } from '../../lib/format.js';
 
 export default function OrderTracking() {
   const { id } = useParams();
+  const toast = useToast();
   const [order, setOrder] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -23,16 +27,30 @@ export default function OrderTracking() {
       .then((res) => mounted && setOrder(res.order))
       .catch((e) => mounted && setError(e))
       .finally(() => mounted && setLoading(false));
-    return () => {
-      mounted = false;
-    };
+    return () => { mounted = false; };
   }, [id]);
 
-  // Realtime: merge status/payment changes without a refetch.
+  // Realtime: merge status/payment changes without a full refetch.
   const onUpdate = useCallback((row) => {
     setOrder((prev) => (prev ? { ...prev, ...row } : prev));
   }, []);
   useOrderRealtime(id, onUpdate);
+
+  async function handleCancel() {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      await api.cancelOrder(order.id);
+      setOrder((prev) => (prev ? { ...prev, order_status: 'CANCELLED' } : prev));
+      setShowCancelConfirm(false);
+      toast.success('Your order has been cancelled.');
+    } catch (err) {
+      toast.error(err.message);
+      setShowCancelConfirm(false);
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   if (loading) {
     return (
@@ -55,6 +73,8 @@ export default function OrderTracking() {
       />
     );
   }
+
+  const canCancel = order.order_status === 'PLACED';
 
   return (
     <div className="mx-auto max-w-2xl">
@@ -79,6 +99,66 @@ export default function OrderTracking() {
         <h2 className="c-eyebrow mb-5">Tracking</h2>
         <OrderTimeline status={order.order_status} />
       </section>
+
+      {/* ── Cancel Order ───────────────────────────────────────────────── */}
+      {canCancel && (
+        <section className="c-surface mt-4 p-5">
+          {showCancelConfirm ? (
+            <div className="rounded-2xl border border-red-200 bg-red-50 p-4">
+              <div className="flex items-start gap-3">
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-600">
+                  <AlertTriangle size={16} />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-espresso-700">Cancel this order?</p>
+                  <p className="mt-1 text-sm text-stone">
+                    This cannot be undone. You can only cancel before the restaurant
+                    accepts your order.
+                  </p>
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <button
+                      onClick={handleCancel}
+                      disabled={cancelling}
+                      className="c-btn inline-flex h-9 items-center rounded-full border border-red-300 bg-red-600 px-4 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                    >
+                      {cancelling ? (
+                        <>
+                          <Spinner className="mr-2 h-4 w-4 text-white" />
+                          Cancelling…
+                        </>
+                      ) : (
+                        'Yes, cancel order'
+                      )}
+                    </button>
+                    <button
+                      onClick={() => setShowCancelConfirm(false)}
+                      disabled={cancelling}
+                      className="c-btn-ghost h-9 rounded-full px-4 text-sm font-semibold disabled:opacity-50"
+                    >
+                      Keep order
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between">
+              <p className="text-sm text-stone">
+                Order not right?{' '}
+                <span className="font-medium text-espresso-700">
+                  You can cancel before the restaurant accepts it.
+                </span>
+              </p>
+              <button
+                onClick={() => setShowCancelConfirm(true)}
+                className="ml-4 shrink-0 text-sm font-semibold text-stone underline-offset-2 hover:text-red-600 hover:underline transition-colors"
+              >
+                Cancel order
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       <section className="c-surface mt-4 p-5">
         <h2 className="c-eyebrow mb-3">Items</h2>

@@ -4,6 +4,17 @@ import { api } from '../lib/api.js';
 
 const AuthContext = createContext(null);
 
+// ── localStorage helpers (safe — catch blocks protect SSR / private browsing) ─
+function getStoredNonce() {
+  try { return localStorage.getItem('vilasa_session_nonce') || null; } catch { return null; }
+}
+function setStoredNonce(nonce) {
+  try { if (nonce) localStorage.setItem('vilasa_session_nonce', nonce); } catch {}
+}
+function clearStoredNonce() {
+  try { localStorage.removeItem('vilasa_session_nonce'); } catch {}
+}
+
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -26,9 +37,40 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  // ── Register this device as the active session ────────────────────────────
+  // Called only when a genuinely new SIGNED_IN event fires (OAuth redirect
+  // completing). Generating a new nonce on the backend invalidates any
+  // previously registered device, enforcing single-device login for customers.
+  // Admins receive nonce=null and are exempt from enforcement.
+  const registerDeviceSession = useCallback(async () => {
+    try {
+      const res = await api.registerSession();
+      if (res?.nonce) setStoredNonce(res.nonce);
+    } catch {
+      // Non-critical — if this fails, single-device enforcement simply won't
+      // apply for this session. The user can still use the app normally.
+    }
+  }, []);
+
+  // ── Sign out this device when session is invalidated ──────────────────────
+  const signOut = useCallback(async () => {
+    clearStoredNonce();
+    await supabase.auth.signOut();
+    setProfile(null);
+    setComplete(false);
+  }, []);
+
   useEffect(() => {
     let mounted = true;
 
+    // Handle sign-out triggered remotely (another device signed in and
+    // displaced this session — dispatched by api.js on SESSION_INVALIDATED).
+    function handleSessionInvalidated() {
+      signOut();
+    }
+    window.addEventListener('vilasa:session-invalidated', handleSessionInvalidated);
+
+    // Restore existing session on mount.
     supabase.auth.getSession().then(async ({ data }) => {
       if (!mounted) return;
       setSession(data.session);
@@ -36,18 +78,36 @@ export function AuthProvider({ children }) {
       setLoading(false);
     });
 
-    const { data: sub } = supabase.auth.onAuthStateChange(async (_event, newSession) => {
+    // Listen for auth state changes.
+    const { data: sub } = supabase.auth.onAuthStateChange(async (event, newSession) => {
       if (!mounted) return;
+
+      // Clear the nonce immediately on sign-out so the next sign-in starts
+      // fresh (no stale nonce in localStorage from the previous session).
+      if (event === 'SIGNED_OUT') {
+        clearStoredNonce();
+      }
+
       setSession(newSession);
       await loadProfile(newSession);
+
+      // On a genuine new sign-in (OAuth redirect completing), register this
+      // device as the active session. Only proceed if localStorage has no
+      // existing nonce — if there's already one, this device is already
+      // registered and we don't want to needlessly displace ourselves.
+      if (event === 'SIGNED_IN' && newSession && !getStoredNonce()) {
+        await registerDeviceSession();
+      }
+
       setLoading(false);
     });
 
     return () => {
       mounted = false;
       sub.subscription.unsubscribe();
+      window.removeEventListener('vilasa:session-invalidated', handleSessionInvalidated);
     };
-  }, [loadProfile]);
+  }, [loadProfile, registerDeviceSession, signOut]);
 
   const signInWithGoogle = useCallback(async (redirectPath = '/') => {
     const redirectTo = `${window.location.origin}${redirectPath}`;
@@ -55,12 +115,6 @@ export function AuthProvider({ children }) {
       provider: 'google',
       options: { redirectTo },
     });
-  }, []);
-
-  const signOut = useCallback(async () => {
-    await supabase.auth.signOut();
-    setProfile(null);
-    setComplete(false);
   }, []);
 
   const refreshProfile = useCallback(async () => {
